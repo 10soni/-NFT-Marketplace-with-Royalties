@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.19;
+
+import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+import "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/utils/Counters.sol";
+
+/**
+ * @title NFT Marketplace with Royalties
+ * @dev A decentralized marketplace for minting, buying, and selling NFTs with automatic royalty distribution
+ */
+contract NFTMarketplaceWithRoyalties is ERC721URIStorage, ReentrancyGuard, Ownable {
+    using Counters for Counters.Counter;
+    
+    Counters.Counter private _tokenIds;
+    Counters.Counter private _itemsSold;
+    
+    uint256 public listingPrice = 0.025 ether;
+    uint256 public constant ROYALTY_PERCENTAGE = 250; // 2.5% in basis points (250/10000)
+    
+    struct MarketItem {
+        uint256 tokenId;
+        address payable seller;
+        address payable owner;
+        address payable creator;
+        uint256 price;
+        bool sold;
+        uint256 royaltyAmount;
+    }
+    
+    mapping(uint256 => MarketItem) private idToMarketItem;
+    mapping(uint256 => address) private tokenCreators;
+    
+    event MarketItemCreated(
+        uint256 indexed tokenId,
+        address seller,
+        address owner,
+        address creator,
+        uint256 price,
+        bool sold
+    );
+    
+    event MarketItemSold(
+        uint256 indexed tokenId,
+        address seller,
+        address buyer,
+        uint256 price,
+        uint256 royaltyPaid
+    );
+    
+    event NFTMinted(
+        uint256 indexed tokenId,
+        address creator,
+        string tokenURI
+    );
+    
+    constructor() ERC721("NFT Marketplace", "NFTM") Ownable(msg.sender) {}
+    
+    /**
+     * @dev Core Function 1: Mint and List NFT
+     * @param tokenURI The metadata URI for the NFT
+     * @param price The selling price for the NFT
+     * @return The token ID of the newly minted NFT
+     */
+    function mintAndListNFT(string memory tokenURI, uint256 price) 
+        public 
+        payable 
+        nonReentrant 
+        returns (uint256) 
+    {
+        require(price > 0, "Price must be greater than 0");
+        require(msg.value == listingPrice, "Must pay listing fee");
+        
+        _tokenIds.increment();
+        uint256 newTokenId = _tokenIds.current();
+        
+        _mint(msg.sender, newTokenId);
+        _setTokenURI(newTokenId, tokenURI);
+        
+        // Store the creator for royalty purposes
+        tokenCreators[newTokenId] = msg.sender;
+        
+        // Create market item
+        createMarketItem(newTokenId, price);
+        
+        emit NFTMinted(newTokenId, msg.sender, tokenURI);
+        
+        return newTokenId;
+    }
+    
+    /**
+     * @dev Core Function 2: Purchase NFT with Royalty Distribution
+     * @param tokenId The ID of the token to purchase
+     */
+    function purchaseNFT(uint256 tokenId) public payable nonReentrant {
+        uint256 price = idToMarketItem[tokenId].price;
+        address seller = idToMarketItem[tokenId].seller;
+        address creator = idToMarketItem[tokenId].creator;
+        
+        require(msg.value == price, "Please submit the asking price");
+        require(idToMarketItem[tokenId].sold == false, "Item already sold");
+        require(seller != msg.sender, "Cannot buy your own NFT");
+        
+        // Calculate royalty
+        uint256 royaltyAmount = 0;
+        if (creator != seller) {
+            royaltyAmount = (price * ROYALTY_PERCENTAGE) / 10000;
+        }
+        
+        uint256 sellerAmount = price - royaltyAmount;
+        
+        // Transfer payments
+        if (royaltyAmount > 0) {
+            payable(creator).transfer(royaltyAmount);
+        }
+        payable(seller).transfer(sellerAmount);
+        
+        // Transfer NFT ownership
+        _transfer(address(this), msg.sender, tokenId);
+        
+        // Update market item
+        idToMarketItem[tokenId].owner = payable(msg.sender);
+        idToMarketItem[tokenId].sold = true;
+        idToMarketItem[tokenId].seller = payable(address(0));
+        idToMarketItem[tokenId].royaltyAmount = royaltyAmount;
+        
+        _itemsSold.increment();
+        
+        emit MarketItemSold(tokenId, seller, msg.sender, price, royaltyAmount);
+    }
+    
+    /**
+     * @dev Core Function 3: Resell NFT (Secondary Market)
+     * @param tokenId The ID of the token to resell
+     * @param price The new selling price
+     */
+    function resellNFT(uint256 tokenId, uint256 price) public payable nonReentrant {
+        require(idToMarketItem[tokenId].owner == msg.sender, "Only item owner can perform this operation");
+        require(msg.value == listingPrice, "Must pay listing fee");
+        require(price > 0, "Price must be greater than 0");
+        
+        idToMarketItem[tokenId].sold = false;
+        idToMarketItem[tokenId].price = price;
+        idToMarketItem[tokenId].seller = payable(msg.sender);
+        idToMarketItem[tokenId].owner = payable(address(this));
+        
+        _itemsSold.decrement();
+        
+        _transfer(msg.sender, address(this), tokenId);
+        
+        emit MarketItemCreated(
+            tokenId,
+            msg.sender,
+            address(this),
+            tokenCreators[tokenId],
+            price,
+            false
+        );
+    }
+    
+    /**
+     * @dev Create a market item (internal function)
+     */
+    function createMarketItem(uint256 tokenId, uint256 price) private {
+        idToMarketItem[tokenId] = MarketItem(
+            tokenId,
+            payable(msg.sender),
+            payable(address(this)),
+            payable(msg.sender),
+            price,
+            false,
+            0
+        );
+        
+        _transfer(msg.sender, address(this), tokenId);
+        
+        emit MarketItemCreated(
+            tokenId,
+            msg.sender,
+            address(this),
+            msg.sender,
+            price,
+            false
+        );
+    }
+    
+    /**
+     * @dev Get all unsold market items
+     */
+    function fetchMarketItems() public view returns (MarketItem[] memory) {
+        uint256 itemCount = _tokenIds.current();
+        uint256 unsoldItemCount = _tokenIds.current() - _itemsSold.current();
+        uint256 currentIndex = 0;
+        
+        MarketItem[] memory items = new MarketItem[](unsoldItemCount);
+        
+        for (uint256 i = 0; i < itemCount; i++) {
+            if (idToMarketItem[i + 1].owner == address(this)) {
+                uint256 currentId = i + 1;
+                MarketItem storage currentItem = idToMarketItem[currentId];
+                items[currentIndex] = currentItem;
+                currentIndex += 1;
+            }
+        }
+        
+        return items;
+    }
+    
+    /**
+     * @dev Get NFTs owned by the caller
+     */
+    function fetchMyNFTs() public view returns (MarketItem[] memory) {
+        uint256 totalItemCount = _tokenIds.current();
+        uint256 itemCount = 0;
+        uint256 currentIndex = 0;
+        
+        for (uint256 i = 0; i < totalItemCount; i++) {
+            if (idToMarketItem[i + 1].owner == msg.sender) {
+                itemCount += 1;
+            }
+        }
+        
+        MarketItem[] memory items = new MarketItem[](itemCount);
+        
+        for (uint256 i = 0; i < totalItemCount; i++) {
+            if (idToMarketItem[i + 1].owner == msg.sender) {
+                uint256 currentId = i + 1;
+                MarketItem storage currentItem = idToMarketItem[currentId];
+                items[currentIndex] = currentItem;
+                currentIndex += 1;
+            }
+        }
+        
+        return items;
+    }
+    
+    /**
+     * @dev Get NFTs listed by the caller
+     */
+    function fetchItemsListed() public view returns (MarketItem[] memory) {
+        uint256 totalItemCount = _tokenIds.current();
+        uint256 itemCount = 0;
+        uint256 currentIndex = 0;
+        
+        for (uint256 i = 0; i < totalItemCount; i++) {
+            if (idToMarketItem[i + 1].seller == msg.sender) {
+                itemCount += 1;
+            }
+        }
+        
+        MarketItem[] memory items = new MarketItem[](itemCount);
+        
+        for (uint256 i = 0; i < totalItemCount; i++) {
+            if (idToMarketItem[i + 1].seller == msg.sender) {
+                uint256 currentId = i + 1;
+                MarketItem storage currentItem = idToMarketItem[currentId];
+                items[currentIndex] = currentItem;
+                currentIndex += 1;
+            }
+        }
+        
+        return items;
+    }
+    
+    /**
+     * @dev Get creator of a specific token
+     */
+    function getTokenCreator(uint256 tokenId) public view returns (address) {
+        return tokenCreators[tokenId];
+    }
+    
+    /**
+     * @dev Update listing price (only owner)
+     */
+    function updateListingPrice(uint256 _listingPrice) public onlyOwner {
+        listingPrice = _listingPrice;
+    }
+    
+    /**
+     * @dev Get listing price
+     */
+    function getListingPrice() public view returns (uint256) {
+        return listingPrice;
+    }
+    
+    /**
+     * @dev Withdraw contract balance (only owner)
+     */
+    function withdraw() public onlyOwner {
+        uint256 balance = address(this).balance;
+        require(balance > 0, "No funds to withdraw");
+        payable(owner()).transfer(balance);
+    }
+}
